@@ -118,21 +118,32 @@ async fn main() {
     {
         let fc_sig = fc.clone();
         tokio::spawn(async move {
-            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+            use tokio::signal::unix::{signal, SignalKind};
+            let term = signal(SignalKind::terminate()).ok();
+            let int = signal(SignalKind::interrupt()).ok();
+            // Any signal (or an unavailable signal API) ends the loop cleanly.
+            if term.is_none() && int.is_none() { return; }
+            let mut term = term;
+            let mut int = int;
             loop {
-                let which = tokio::select! {
-                    _ = sigterm.as_mut().map(|s| s.recv()), if sigterm.is_some() => 0,
-                    _ = sigint.as_mut().map(|s| s.recv()), if sigint.is_some() => 1,
-                    else => break,
-                };
-                let _ = which;
-                tracing::info!("signal received, shutting down");
-                fc_sig.running.store(false, std::sync::atomic::Ordering::Relaxed);
-                fc_sig.notify_wake();
-                break;
+                tokio::select! {
+                    _ = maybe_recv(term.as_mut()) => break,
+                    _ = maybe_recv(int.as_mut()) => break,
+                }
             }
+            tracing::info!("signal received, shutting down");
+            fc_sig.running.store(false, std::sync::atomic::Ordering::Relaxed);
+            fc_sig.notify_wake();
         });
+
+        // Helper: turn Option<&mut SignalStream> into a future that never
+        // resolves when the stream is unavailable, so select! stays valid.
+        async fn maybe_recv(s: Option<&mut tokio::signal::unix::Signal>) {
+            match s {
+                Some(stream) => { let _ = stream.recv().await; }
+                None => { std::future::pending::<()>().await; }
+            }
+        }
     }
 
     // Main poll loop — blocking work runs on a dedicated blocking thread.
