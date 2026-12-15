@@ -1,0 +1,25 @@
+[Unit]
+Description=ForgeCI (Rust) - self-hosted GitHub push CI (poll -> build -> release)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=forgeci
+Group=forgeci
+EnvironmentFile=-/etc/forgeci/env
+ExecStart=/opt/forgeci/forgeci --config /etc/forgeci/config.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/forgeci
+# Freeze protection: kill runaway builds instead of dragging the box down.
+MemoryHigh=2800M
+MemoryMax=3500M
+MemorySwapMax=1500M
+OOMPolicy=kill
+
+[Install]
+WantedBy=multi-user.target

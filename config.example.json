@@ -1,0 +1,28 @@
+{
+  "token": "PASTE_YOUR_GITHUB_TOKEN_HERE",
+  "api": "https://api.github.com",
+  "poll_interval": 60,
+  "max_parallel": 1,
+  "build_timeout": 3600,
+  "workdir": "/var/lib/forgeci",
+  "keep_builds": 5,
+  "release_keep": 10,
+  "cache_idle_hours": 24,
+  "build_on_start": false,
+  "discover": {
+    "mode": "manual",
+    "topics": ["forgeci"],
+    "exclude": []
+  },
+  "repos": [
+    "yourname/demo-flutter",
+    "yourname/demo-node",
+    "yourname/demo-rust"
+  ],
+  "web": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 8095,
+    "token": "PASTE_A_RANDOM_WEB_TOKEN_HERE"
+  }
+}

@@ -1,0 +1,8 @@
+# Always store and check out these as LF (they run on Linux).
+*.sh text eol=lf
+*.service text eol=lf
+*.rs text eol=lf
+Cargo.toml text eol=lf
+Cargo.lock text eol=lf
+*.md text eol=lf
+*.json text eol=lf
