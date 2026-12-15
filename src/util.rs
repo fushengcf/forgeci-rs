@@ -218,7 +218,7 @@ pub fn zip_dir(src: &Path, dest: &Path) -> Result<PathBuf, BuildError> {
     if let Some(p) = dest.parent() { std::fs::create_dir_all(p).ok(); }
     let file = File::create(dest).map_err(|e| BuildError::new(format!("zip create: {}", e)))?;
     let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::FileOptions::default()
+    let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     let mut paths: Vec<PathBuf> = Vec::new();
     collect_files(src, &mut paths)?;
