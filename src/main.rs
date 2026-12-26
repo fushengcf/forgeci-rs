@@ -157,6 +157,10 @@ async fn main() {
             let t0 = util::now();
             fc_poll.poll_cycle();
             if once { fc_poll.wait_idle(); break; }
+            // Wakeups that arrived *during* poll_cycle saw stale state and are
+            // now redundant: clear them before waiting so a trigger cannot
+            // cause an immediate second poll of the same commit.
+            fc_poll.clear_wake();
             let elapsed = util::now() - t0;
             let wait = (interval as f64 - elapsed).max(1.0) as u64;
             // wait on wake condvar with timeout
@@ -167,7 +171,6 @@ async fn main() {
             } else {
                 drop(flag);
             }
-            fc_poll.clear_wake();
         }
         tracing::info!("bye");
     });

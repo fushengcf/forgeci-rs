@@ -18,6 +18,7 @@ pub fn router(fc: Arc<ForgeCI>) -> Router {
         .route("/", get(dashboard))
         .route("/api/status", get(api_status))
         .route("/api/refresh", get(api_refresh))
+        .route("/api/log", get(api_log))
         .route("/build/:bid", get(build_page))
         .route("/artifact/*path", get(artifact))
         .route("/api/trigger", post(trigger))
@@ -76,6 +77,34 @@ async fn build_page(State(fc): State<Arc<ForgeCI>>, axum::extract::Path(bid): ax
     Html(render_build(&fc, bid))
 }
 
+/// Incremental log tail: returns only bytes after `offset`, UTF-8 aligned, so
+/// the build page can append DOM nodes without ever reloading the page.
+async fn api_log(State(fc): State<Arc<ForgeCI>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let bid = qget(&q, "bid").parse::<u64>().unwrap_or(0);
+    let offset = qget(&q, "offset").parse::<usize>().unwrap_or(0);
+    let rec = {
+        let st = fc.state.lock().unwrap();
+        st.builds.iter().find(|b| b.id == bid).cloned()
+    }.or_else(|| fc.active.lock().unwrap().clone().filter(|r| r.id == bid));
+    let Some(rec) = rec else { return (StatusCode::NOT_FOUND, "build not found").into_response() };
+    let data = std::fs::read(fc.workdir.join(&rec.log)).unwrap_or_default();
+    let (text, end) = log_chunk(&data, offset, 256 * 1024);
+    Json(json!({
+        "text": text,
+        "offset": end,
+        "done": rec.status != "running",
+    })).into_response()
+}
+
+/// Return the UTF-8-aligned slice starting at `offset` and the next offset.
+fn log_chunk(data: &[u8], offset: usize, max: usize) -> (String, usize) {
+    let mut off = offset.min(data.len());
+    while off < data.len() && (data[off] & 0xC0) == 0x80 { off += 1; }
+    let mut end = off.saturating_add(max).min(data.len());
+    while end > off && end < data.len() && (data[end] & 0xC0) == 0x80 { end -= 1; }
+    (String::from_utf8_lossy(&data[off..end]).to_string(), end)
+}
+
 async fn artifact(State(fc): State<Arc<ForgeCI>>, axum::extract::Path(path): axum::extract::Path<String>) -> Response {
     // path = "<bid>/<filename...>"
     let mut it = path.splitn(2, '/');
@@ -129,8 +158,17 @@ async fn build(State(fc): State<Arc<ForgeCI>>, RawQuery(raw): RawQuery) -> Respo
         }
         r
     };
-    fc.enqueue(Job::new(&repo, &kind, &rf));
-    (StatusCode::OK, format!("queued {} {} {}\n", repo, kind, rf)).into_response()
+    let force = qget(&q, "force") == "1";
+    let mut job = Job::new(&repo, &kind, &rf);
+    job.sha = qget(&q, "sha");
+    if job.sha.is_empty() {
+        job.sha = fc.state.lock().unwrap().repos.get(&repo)
+            .and_then(|r| r.sha.clone()).unwrap_or_default();
+    }
+    let ok = if force { fc.enqueue_force(job) } else { fc.enqueue(job) };
+    let msg = if ok { format!("queued {} {} {}\n", repo, kind, rf) }
+              else { format!("duplicate build suppressed for {} {} {}\n", repo, kind, rf) };
+    (StatusCode::OK, msg).into_response()
 }
 
 async fn toggle(State(fc): State<Arc<ForgeCI>>, RawQuery(raw): RawQuery) -> Response {
@@ -341,10 +379,13 @@ fn render_build(fc: &Arc<ForgeCI>, bid: u64) -> String {
     let Some(rec) = rec else { return page_html(&bid.to_string(), "<p>build not found (maybe pruned)</p>", None) };
     let log_file = fc.workdir.join(&rec.log);
     let mut tail = String::new();
+    let mut file_len = 0usize;
     if log_file.is_file() {
         let data = std::fs::read(&log_file).unwrap_or_default();
-        let data = if data.len() > 400_000 { &data[data.len() - 400_000..] } else { &data };
-        tail = String::from_utf8_lossy(data).to_string();
+        file_len = data.len();
+        let mut start = data.len().saturating_sub(400_000);
+        while start < data.len() && (data[start] & 0xC0) == 0x80 { start += 1; }
+        tail = String::from_utf8_lossy(&data[start..]).to_string();
     }
     let mut arts = String::new();
     for a in &rec.artifacts {
@@ -352,16 +393,54 @@ fn render_build(fc: &Arc<ForgeCI>, bid: u64) -> String {
             bid, urlencoding::encode(&a.name), a.name, fmt_size(a.size)));
     }
     let running = rec.status == "running";
-    let body = format!("<h2>#{} {} <code>{}</code> {}</h2><div class='muted'>type={} · commit <code>{}</code> · {}s · {} · <a href='https://github.com/{}'>github</a></div>{}{}{}<pre>{}<span id='end'></span></pre>{}",
+    let body = format!("<h2>#{} {} <code>{}</code> {}</h2><div class='muted'>type={} · commit <code>{}</code> · {}s · {} · <a href='https://github.com/{}'>github</a></div>{}{}{}<pre id='log' data-offset='{}'>{}</pre>{}",
         rec.id, rec.repo, rec.rf, status_pill(&rec.status), rec.ptype, sha7(&rec.sha), rec.duration,
         iso(Some(rec.start)), rec.repo,
         if rec.error.is_empty() { String::new() } else { format!("<p class='fail'>{}</p>", rec.error) },
         if arts.is_empty() { String::new() } else { format!("<h2>Artifacts</h2><ul>{}</ul>", arts) },
-        if running { "<h2>实时日志</h2><div class='muted'>每 4 秒自动刷新 · <a href='#'>手动刷新</a></div>" } else { "<h2>日志</h2>" },
+        if running { "<h2>实时日志</h2><div class='muted' id='live-hint'>增量追加 · 每 2 秒拉取新日志 · <a href='#'>手动刷新</a></div>" } else { "<h2>日志</h2>" },
+        file_len,
         html_escape(&tail),
-        if running { "<script>setTimeout(function(){var e=document.getElementById('end');if(e)e.scrollIntoView();},80);setInterval(function(){location.reload();},4000);</script>" } else { "" });
+        if running { LIVE_LOG_JS.replace("__BID__", &bid.to_string()) } else { String::new() });
     page_html(&format!("#{} {}", bid, rec.repo), &body, None)
 }
+
+/// Appends only new log bytes as DOM nodes. Never reloads the page and never
+/// rewrites innerHTML: when the log container is at the bottom it stays pinned
+/// to the newest line; when the user scrolled up, scrollTop is left untouched.
+const LIVE_LOG_JS: &str = r#"
+<script>
+(function(){
+  var pre=document.getElementById('log'), bid=__BID__, done=false;
+  function atBottom(){
+    return pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 12;
+  }
+  function poll(){
+    if(done) return;
+    fetch('/api/log?bid='+bid+'&offset='+encodeURIComponent(pre.dataset.offset||'0'))
+      .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+      .then(function(d){
+        if(typeof d.offset==='number') pre.dataset.offset=String(d.offset);
+        if(d.text){
+          var stick=atBottom();
+          var node=document.createElement('span');
+          node.textContent=d.text;
+          pre.appendChild(node);
+          if(stick) pre.scrollTop=pre.scrollHeight;
+        }
+        if(d.done){
+          done=true;
+          var hint=document.getElementById('live-hint');
+          if(hint) hint.textContent='构建已结束 · 刷新页面查看完整结果';
+        }
+      })
+      .catch(function(e){console.log(e);})
+      .finally(function(){ if(!done) setTimeout(poll,2000); });
+  }
+  setTimeout(function(){ pre.scrollTop=pre.scrollHeight; poll(); },80);
+})();
+</script>
+"#;
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -501,3 +580,31 @@ document.addEventListener('dragend',function(e){var li=e.target.closest('#queue 
 document.addEventListener('dragover',function(e){var li=e.target.closest('#queue li[data-uid]');if(!li)return;e.preventDefault();var d=document.querySelector('#queue .dragging');if(!d||d===li)return;var r=li.getBoundingClientRect();var after=e.clientY>r.top+r.height/2;li.parentNode.insertBefore(d,after?li.nextSibling:li);});
 </script>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::log_chunk;
+
+    #[test]
+    fn log_chunk_is_incremental_and_utf8_safe() {
+        let full = "第一行\n第二行中文\n".to_string();
+        let data = full.as_bytes();
+        let mut off = 0;
+        let mut collected = String::new();
+        let mut rounds = 0;
+        while off < data.len() {
+            assert!(rounds < 20, "incremental chunking did not converge");
+            let (chunk, next) = log_chunk(data, off, 8);
+            assert!(next > off, "offset must advance");
+            assert!(next >= data.len() || data[next] & 0xC0 != 0x80,
+                "offset must land on a char boundary");
+            assert_eq!(&full[off..next], chunk);
+            collected.push_str(&chunk);
+            off = next;
+            rounds += 1;
+        }
+        assert_eq!(collected, full);
+        let (empty, _) = log_chunk(data, off, 8);
+        assert!(empty.is_empty());
+    }
+}

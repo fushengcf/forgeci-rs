@@ -56,6 +56,7 @@ pub struct PendingJob {
     #[serde(default)] pub queued_at: f64,
     #[serde(default)] pub retries: u32,
     #[serde(default)] pub running: bool,
+    #[serde(default)] pub sha: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,11 +107,16 @@ impl Job {
     pub fn key(&self) -> (String, String, String) {
         (self.repo.clone(), self.kind.clone(), self.rf.clone())
     }
+    /// Identity of a single concrete build: same repo/ref at a different commit
+    /// is a different build and is allowed to queue behind the running one.
+    pub fn dedup_key(&self) -> (String, String, String, String) {
+        (self.repo.clone(), self.kind.clone(), self.rf.clone(), self.sha.clone())
+    }
     pub fn to_pending(&self, running: bool) -> PendingJob {
         PendingJob {
             uid: self.uid, repo: self.repo.clone(), kind: self.kind.clone(),
             rf: self.rf.clone(), queued_at: self.queued_at, retries: self.retries,
-            running,
+            running, sha: self.sha.clone(),
         }
     }
 }

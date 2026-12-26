@@ -28,6 +28,9 @@ pub struct ForgeCI {
     /// queue of pending jobs (index 0 = next up)
     pub jobs: Mutex<Vec<Job>>,
     pub queued: Mutex<HashSet<(String, String, String)>>,
+    /// Concrete build fingerprints (repo, kind, ref, sha) currently executing.
+    /// Covers the running job so poll / manual / retry paths cannot launch it twice.
+    pub inflight: Mutex<HashSet<(String, String, String, String)>>,
     pub current_job: Mutex<Option<Job>>,
     pub active: Mutex<Option<BuildRecord>>,
     pub job_event: Condvar,
@@ -68,13 +71,18 @@ impl ForgeCI {
         let mut build_env_extra = BTreeMap::new();
         Config::load_env_file(&workdir, &mut build_env_extra);
 
-        // restore pending queue
+        // restore pending queue (skip interrupted in-flight jobs: they were
+        // marked "interrupted by service restart" above and must not re-run)
         let mut job_uid = state.job_uid;
         let mut jobs = Vec::new();
         let mut queued = HashSet::new();
+        let mut seen = HashSet::new();
         for p in &state.pending_jobs {
+            if p.running { continue; }
             let mut j = Job::new(&p.repo, &p.kind, &p.rf);
             j.uid = p.uid; j.queued_at = p.queued_at; j.retries = p.retries;
+            j.sha = p.sha.clone();
+            if !seen.insert(j.dedup_key()) { continue; }
             queued.insert(j.key());
             job_uid = job_uid.max(j.uid);
             jobs.push(j);
@@ -93,6 +101,7 @@ impl ForgeCI {
         let fc = Self {
             cfg, token, gh, workdir, dir_work, dir_logs, dir_arts, state_path,
             state: Mutex::new(state), jobs: Mutex::new(jobs), queued: Mutex::new(queued),
+            inflight: Mutex::new(HashSet::new()),
             current_job: Mutex::new(None), active: Mutex::new(None),
             job_event: Condvar::new(), wake: Condvar::new(), wake_flag: Mutex::new(false),
             running: AtomicBool::new(true), discovered: Mutex::new(vec![]),
@@ -217,9 +226,15 @@ impl ForgeCI {
                         tracing::info!("[{}] auto-build disabled; skip {}", full, sha7(&head));
                         self.state.lock().unwrap().repos.entry(full.into()).or_default().sha = Some(head.clone());
                     } else {
-                        tracing::info!("[{}] new commit {} on {} -> queue build", full, sha7(&head), branch);
-                        self.enqueue(Job::new(full, "branch", &branch));
+                        // Persist the observed head BEFORE enqueue() writes state:
+                        // enqueue() calls save_state(), so writing sha afterwards
+                        // leaves a crash window where the old sha is on disk and
+                        // the same commit gets queued again after a restart.
                         self.state.lock().unwrap().repos.entry(full.into()).or_default().sha = Some(head.clone());
+                        let mut job = Job::new(full, "branch", &branch);
+                        job.sha = head.clone();
+                        tracing::info!("[{}] new commit {} on {} -> queue build", full, sha7(&head), branch);
+                        self.enqueue(job);
                     }
                 }
             }
@@ -266,26 +281,63 @@ impl ForgeCI {
         Ok(())
     }
 
-    pub fn enqueue(self: &Arc<Self>, mut job: Job) {
+    pub fn enqueue(self: &Arc<Self>, job: Job) -> bool {
+        self.enqueue_inner(job, true, false)
+    }
+
+    /// Explicit operator override (`force=1`) to rebuild the same commit.
+    pub fn enqueue_force(self: &Arc<Self>, job: Job) -> bool {
+        self.enqueue_inner(job, false, true)
+    }
+
+    /// Deduplicate on (repo, kind, ref, sha) across pending + running builds.
+    /// A pending job for the same ref at a *different* commit may be replaced
+    /// (it has not run yet); a build already running is never launched twice.
+    /// `respect_inflight=false` is used only by retry/force paths.
+    pub fn enqueue_inner(self: &Arc<Self>, mut job: Job, respect_inflight: bool, force: bool) -> bool {
+        if job.sha.is_empty() {
+            if let Some(s) = self.state.lock().unwrap().repos.get(&job.repo).and_then(|r| r.sha.clone()) {
+                job.sha = s;
+            }
+        }
         let key = job.key();
+        let fkey = job.dedup_key();
         {
             let mut jobs = self.jobs.lock().unwrap();
             let mut queued = self.queued.lock().unwrap();
+            let running_same = {
+                let inflight = self.inflight.lock().unwrap();
+                let cur = self.current_job.lock().unwrap();
+                !force && respect_inflight && (
+                    inflight.contains(&fkey) ||
+                    cur.as_ref().map(|j| j.dedup_key() == fkey).unwrap_or(false)
+                )
+            };
+            if running_same {
+                tracing::info!("[{}] duplicate build suppressed (already running {} {})", job.repo, job.kind, job.rf);
+                return false;
+            }
+            if !force && jobs.iter().any(|j| j.dedup_key() == fkey) {
+                tracing::info!("[{}] duplicate build suppressed (already pending {} {})", job.repo, job.kind, job.rf);
+                return false;
+            }
             let uid = self.job_uid.fetch_add(1, Ordering::SeqCst) + 1;
             job.uid = uid;
             job.queued_at = now();
-            if queued.contains(&key) {
-                if let Some(j) = jobs.iter_mut().find(|j| j.key() == key) { *j = job.clone(); }
-                tracing::info!("[{}] {} {} re-queued (replaced older pending job)", job.repo, job.kind, job.rf);
+            if let Some(pos) = jobs.iter().position(|j| j.key() == key) {
+                tracing::info!("[{}] {} {} pending job replaced (new commit {})", job.repo, job.kind, job.rf, sha7(&job.sha));
+                jobs[pos] = job.clone();
+                queued.insert(key);
             } else {
                 queued.insert(key);
                 jobs.push(job.clone());
-                tracing::info!("[{}] queued {} {} (position {})", job.repo, job.kind, job.rf, jobs.len());
+                tracing::info!("[{}] queued {} {} {} (position {})", job.repo, job.kind, job.rf, sha7(&job.sha), jobs.len());
             }
             self.persist_queue_locked(&jobs);
         }
         self.save_state();
         self.notify_job();
+        true
     }
 
     pub fn persist_queue_public(&self, jobs: &[Job]) { self.persist_queue_locked(jobs); }
@@ -359,6 +411,9 @@ impl ForgeCI {
                 if jobs.is_empty() { None } else {
                     let j = jobs.remove(0);
                     self.queued.lock().unwrap().remove(&j.key());
+                    // Register inflight while still holding the jobs lock so a
+                    // concurrent enqueue cannot slip in a duplicate of this job.
+                    self.inflight.lock().unwrap().insert(j.dedup_key());
                     self.persist_queue_locked(&jobs);
                     Some(j)
                 }
@@ -369,6 +424,7 @@ impl ForgeCI {
                 let _ = self.job_event.wait_timeout(guard, Duration::from_secs(1));
                 continue;
             };
+            let fkey = job.dedup_key();
             *self.current_job.lock().unwrap() = Some(job.clone());
             self.persist_queue_locked(&self.jobs.lock().unwrap().clone());
             self.save_state();
@@ -383,6 +439,7 @@ impl ForgeCI {
                     .output();
             }
             *self.current_job.lock().unwrap() = None;
+            self.inflight.lock().unwrap().remove(&fkey);
             self.save_state();
         }
     }
@@ -498,6 +555,9 @@ impl ForgeCI {
         let url = format!("https://github.com/{}.git", job.repo);
         let spec = if job.kind == "branch" { format!("refs/heads/{}", job.rf) }
                    else { format!("refs/tags/{}", job.rf) };
+        // Pin checkout to the commit observed at enqueue time so two queued
+        // jobs can never silently resolve to the same moving branch head.
+        let fetch_spec = if job.sha.len() >= 40 { job.sha.clone() } else { spec.clone() };
         let cmd = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
         let gargs = ["-c", "http.version=HTTP/1.1", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"];
         let delays = [5u64, 15, 30, 60];
@@ -511,8 +571,15 @@ impl ForgeCI {
                 run(&c, dest, env, None, 60, true)?;
                 c = cmd(&["git"]);
                 c.extend(gargs.iter().map(|s| s.to_string()));
-                c.extend(["fetch".into(), "-q".into(), "--depth".into(), "1".into(), "origin".into(), spec.clone()]);
-                run(&c, dest, env, None, 900, true)?;
+                c.extend(["fetch".into(), "-q".into(), "--depth".into(), "1".into(), "origin".into(), fetch_spec.clone()]);
+                if let Err(e) = run(&c, dest, env, None, 900, true) {
+                    if fetch_spec == spec { return Err(e); }
+                    tracing::info!("[{}] fetch by sha {} failed, falling back to {}", job.repo, sha7(&job.sha), spec);
+                    let mut c2 = cmd(&["git"]);
+                    c2.extend(gargs.iter().map(|s| s.to_string()));
+                    c2.extend(["fetch".into(), "-q".into(), "--depth".into(), "1".into(), "origin".into(), spec.clone()]);
+                    run(&c2, dest, env, None, 900, true)?;
+                }
                 run(&cmd(&["git", "checkout", "-q", "--detach", "FETCH_HEAD"]), dest, env, None, 60, true)?;
                 let (_, out) = run_capture(&cmd(&["git", "rev-parse", "HEAD"]), dest, env, 60, true)?;
                 c = cmd(&["git"]);
@@ -647,19 +714,18 @@ impl ForgeCI {
     }
 
     fn requeue_retry(self: &Arc<Self>, job: &Job, retry: u32, desc: &str, logfn: &LogFn) {
-        logfn(&format!("{}; re-queued for retry {}/2 at queue tail", desc, retry));
         let mut nj = Job::new(&job.repo, &job.kind, &job.rf);
         nj.retries = retry;
-        {
-            let mut jobs = self.jobs.lock().unwrap();
-            let uid = self.job_uid.fetch_add(1, Ordering::SeqCst) + 1;
-            nj.uid = uid; nj.queued_at = now();
-            self.queued.lock().unwrap().insert(nj.key());
-            jobs.push(nj);
-            self.persist_queue_locked(&jobs);
+        nj.sha = if job.sha.is_empty() { job.built_sha.clone() } else { job.sha.clone() };
+        if nj.sha.is_empty() {
+            nj.sha = self.state.lock().unwrap().repos.get(&job.repo)
+                .and_then(|r| r.sha.clone()).unwrap_or_default();
         }
-        self.save_state();
-        self.notify_job();
+        if self.enqueue_inner(nj, false, false) {
+            logfn(&format!("{}; re-queued for retry {}/2", desc, retry));
+        } else {
+            logfn(&format!("{}; retry {}/2 suppressed (already queued)", desc, retry));
+        }
     }
 
     fn run_build(self: &Arc<Self>, job: &Job) -> Result<(), BuildError> {
@@ -862,6 +928,15 @@ impl ForgeCI {
         if rec.artifacts.is_empty() { return Err(BuildError::new("build succeeded but produced no artifacts")); }
         self.publish_release(&job2, &build_root, &a_dir, logfn)?;
         self.set_status(repo, &job2, bid, "success", &format!("ok in {}s, {} artifacts", dur, rec.artifacts.len()));
+        if !job2.built_sha.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            let rs = st.repos.entry(repo.clone()).or_default();
+            // Only fill/align with the built sha; never roll back a newer head
+            // already observed by poll_cycle.
+            if rs.sha.is_none() || rs.sha.as_deref() == Some(job.sha.as_str()) {
+                rs.sha = Some(job2.built_sha.clone());
+            }
+        }
         rec.status = "success".into();
         Ok(())
     }
@@ -1043,3 +1118,85 @@ impl ForgeCI {
 }
 
 fn truncate(s: &str, n: usize) -> String { s.chars().take(n).collect() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn test_fc() -> (Arc<ForgeCI>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeci-dedup-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+        let mut cfg = Config::default();
+        cfg.token = "test-token".into();
+        cfg.workdir = dir.to_string_lossy().to_string();
+        cfg.discover.mode = "manual".into();
+        cfg.repos = vec!["o/r".into()];
+        (ForgeCI::new(cfg).unwrap(), dir)
+    }
+
+    fn job(sha: &str) -> Job {
+        let mut j = Job::new("o/r", "branch", "main");
+        j.sha = sha.into();
+        j
+    }
+
+    #[test]
+    fn same_commit_is_never_enqueued_twice() {
+        let (fc, dir) = test_fc();
+        let sha = "a".repeat(40);
+        assert!(fc.enqueue(job(&sha)));
+        assert!(!fc.enqueue(job(&sha)));
+        assert_eq!(fc.jobs.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_older_commit_is_replaced_not_duplicated() {
+        let (fc, dir) = test_fc();
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        assert!(fc.enqueue(job(&a)));
+        assert!(fc.enqueue(job(&b)));
+        let jobs = fc.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].sha, b);
+        drop(jobs);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inflight_commit_blocks_duplicate_and_force_overrides() {
+        let (fc, dir) = test_fc();
+        let sha = "c".repeat(40);
+        let j = job(&sha);
+        fc.inflight.lock().unwrap().insert(j.dedup_key());
+        assert!(!fc.enqueue(job(&sha)));
+        assert!(fc.jobs.lock().unwrap().is_empty());
+        assert!(fc.enqueue_force(job(&sha)));
+        assert_eq!(fc.jobs.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_skips_interrupted_running_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeci-restore-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+        let mut cfg = Config::default();
+        cfg.token = "test-token".into();
+        cfg.workdir = dir.to_string_lossy().to_string();
+        cfg.repos = vec!["o/r".into()];
+        let mut st = State::default();
+        st.pending_jobs.push(crate::state::PendingJob {
+            uid: 1, repo: "o/r".into(), kind: "branch".into(), rf: "main".into(),
+            queued_at: now(), retries: 0, running: true, sha: "d".repeat(40),
+        });
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("state.json"), serde_json::to_string_pretty(&st).unwrap()).unwrap();
+        let fc = ForgeCI::new(cfg).unwrap();
+        assert!(fc.jobs.lock().unwrap().is_empty(), "interrupted running job must not re-run");
+        let _ = fs::remove_dir_all(dir);
+    }
+}
